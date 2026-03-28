@@ -2,6 +2,7 @@ import hostStyles from '../styles/host.css?inline';
 import litegraphStyles from 'litegraph.js/css/litegraph.css?inline';
 import { LiteGraph, LGraph, LGraphCanvas } from 'litegraph.js';
 import { C1XBaseNode } from './c1x-base-node';
+import './c1x-catalog-nodes';
 import { formsCycle } from '../utils/dfs';
 
 LiteGraph.registerNodeType('c1x/draftable_node', C1XBaseNode as any);
@@ -39,62 +40,6 @@ export class WorkflowBuilder extends HTMLElement {
 
   connectedCallback() {
     this.render();
-    setTimeout(() => {
-      this.runDebugCycleTest();
-    }, 1000);
-  }
-
-  private debugLog(msg: string, ...args: any[]) {
-    try {
-      const safeArgs = args.map(a => {
-        if (a && typeof a === 'object') {
-          return {
-             type: a.type,
-             has_connected: a.has_connected,
-             link_id: a.link_info?.id,
-             origin: a.link_info?.origin_id,
-             target: a.link_info?.target_id,
-             slot: a.link_info?.origin_slot
-          };
-        }
-        return a;
-      });
-      console.log('[DEBUG-TEST]', msg, ...safeArgs);
-      let div = document.getElementById('debug-cycles');
-      if (!div) {
-        div = document.createElement('div');
-        div.id = 'debug-cycles';
-        div.style.position = 'fixed';
-        div.style.bottom = '0';
-        div.style.left = '0';
-        div.style.background = 'white';
-        div.style.zIndex = '9999';
-        div.style.whiteSpace = 'pre';
-        document.body.appendChild(div);
-      }
-      div.innerHTML += msg + ' ' + JSON.stringify(safeArgs) + '\\n';
-    } catch (e) {
-      console.error(e);
-    }
-  }
-
-  private runDebugCycleTest() {
-    if (!this.graph) return;
-    this.debugLog('Starting test');
-    const n1 = (LiteGraph as any).createNode('c1x/draftable_node');
-    const n2 = (LiteGraph as any).createNode('c1x/draftable_node');
-    this.graph.add(n1);
-    this.graph.add(n2);
-    
-    this.debugLog('Connecting n1 -> n2');
-    n1.connect(0, n2, 0);
-    this.graph.runStep(1); // Force update
-
-    this.debugLog('Connecting n2 -> n1 (Expect cycle)');
-    n2.connect(0, n1, 0);
-    this.graph.runStep(1); // Force update
-    
-    this.debugLog('Test finished. Toast classes:', this.shadowRoot?.getElementById('c1x-toast')?.className);
   }
 
   disconnectedCallback() {
@@ -110,12 +55,43 @@ export class WorkflowBuilder extends HTMLElement {
   }
 
   private handleDeploy = () => {
+    if (!this.graph) return;
+    
+    const rawData = this.graph.serialize();
+    
+    // Transform LiteGraph output into a clean, platform-agnostic format
+    const cleanNodes = (rawData.nodes || []).map((n: any) => ({
+      id: n.id,
+      type: n.type.replace('c1x/', ''),
+      title: n.title,
+      properties: n.properties || {}
+    }));
+
+    // LiteGraph links are arrays: [id, origin_id, origin_slot, target_id, target_slot, type]
+    const cleanConnections = (rawData.links || []).map((l: any[]) => ({
+      id: l[0],
+      sourceNodeId: l[1],
+      sourceSlot: l[2],
+      targetNodeId: l[3],
+      targetSlot: l[4]
+    }));
+
+    const platformAgnosticPayload = {
+      campaignId: this.payload?.campaignId || 'draft',
+      nodes: cleanNodes,
+      connections: cleanConnections
+    };
+
     const event = new CustomEvent('c1x-deploy', {
-      detail: { ...this.payload, graphState: this.graph?.serialize() || {} },
+      detail: platformAgnosticPayload,
       bubbles: true,
       composed: true
     });
     this.dispatchEvent(event);
+    
+    // Also log it so its visible in the console during dev
+    console.log('[Deploy Target] Clean Payload:', platformAgnosticPayload);
+    this.showToast("\u2705 Workflow deployed successfully!", 'success');
   };
 
   private render() {
@@ -136,8 +112,26 @@ export class WorkflowBuilder extends HTMLElement {
                 Nodes Loaded: ${hasError ? 'Error parsing payload' : nodeCount}
               </span>
             </div>
-            <div>
-              <button id="btn-add-node" class="c1x-btn-secondary" style="margin-right: 8px; font-weight: 600;">+ Add Node</button>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <select id="node-type-select" class="c1x-select">
+                <optgroup label="Standard Elements">
+                  <option value="c1x/audience">Audience</option>
+                  <option value="c1x/wait">Wait Delay</option>
+                  <option value="c1x/action">Action Task</option>
+                  <option value="c1x/split">Split Condition</option>
+                  <option value="c1x/ai">AI Generation</option>
+                </optgroup>
+                <optgroup label="Advanced Integrations">
+                  <option value="c1x/at_risk_warning">At-Risk Warning</option>
+                  <option value="c1x/smart_channel">Smart Channel Pivot</option>
+                  <option value="c1x/audience_growth">Audience Growth</option>
+                  <option value="c1x/auto_testing">Auto A/B/n Testing</option>
+                  <option value="c1x/competitor_detector">Competitor Detector</option>
+                  <option value="c1x/reply_handler">Reply Handler</option>
+                  <option value="c1x/payment_trigger">Payment Auto Trigger</option>
+                </optgroup>
+              </select>
+              <button id="btn-add-selected-node" class="c1x-btn-secondary" style="font-weight: 600;">+ Add Node</button>
               <button class="c1x-deploy-button">Deploy</button>
             </div>
           </div>
@@ -166,15 +160,19 @@ export class WorkflowBuilder extends HTMLElement {
         this.deployButton.addEventListener('click', this.handleDeploy);
       }
 
-      const btnAddNode = this.shadowRoot.querySelector('#btn-add-node');
-      if (btnAddNode) {
-        btnAddNode.addEventListener('click', () => {
+      const btnAddSelected = this.shadowRoot.querySelector('#btn-add-selected-node');
+      const selectMenu = this.shadowRoot.querySelector('#node-type-select') as HTMLSelectElement;
+
+      if (btnAddSelected && selectMenu) {
+        btnAddSelected.addEventListener('click', () => {
           if (this.graph) {
+            const nodeType = selectMenu.value;
             // @ts-ignore
-            const node = LiteGraph.createNode('c1x/draftable_node');
-            // Offset positioning for testing
-            node.pos = [150 + Math.random() * 50, 150 + Math.random() * 50];
-            this.graph.add(node);
+            const node = LiteGraph.createNode(nodeType);
+            if (node) {
+              node.pos = [150 + Math.random() * 50, 150 + Math.random() * 50];
+              this.graph.add(node);
+            }
           }
         });
       }
@@ -229,27 +227,30 @@ export class WorkflowBuilder extends HTMLElement {
       // Hook real-time cycle detection
       this.graph.onNodeConnectionChange = (
         type: number,
-        _node: any,
-        _slot: number,
-        has_connected: boolean,
-        link_info: any
+        source_node: any,
+        source_slot: number,
+        target_node?: any,
+        _target_slot?: number
       ) => {
-        this.debugLog('onNodeConnectionChange fired', { type, has_connected, link_info });
-        if (has_connected && type === LiteGraph.OUTPUT && link_info) {
-          this.debugLog('Triggering validateGraphForCycles');
-          this.validateGraphForCycles(link_info);
+        if (type === LiteGraph.OUTPUT && target_node) {
+          
+          if (!source_node.properties?.configured || !target_node.properties?.configured) {
+            source_node.disconnectOutput(source_slot);
+            this.showToast("⚠ Nodes must be configured before connecting.", 'warning');
+            return;
+          }
+
+          this.validateGraphForCycles(source_node.id, target_node.id, source_slot);
         }
       };
     }
   }
 
-  private validateGraphForCycles(newLink: any) {
+  private validateGraphForCycles(sourceNodeId: number, targetNodeId: number, sourceSlot: number) {
     if (!this.graph) return;
 
     const adjList: Record<number, number[]> = {};
     for (const linkId in this.graph.links) {
-      if (String(linkId) === String(newLink.id)) continue;
-      
       const link = this.graph.links[linkId];
       if (link) {
         if (!adjList[link.origin_id]) adjList[link.origin_id] = [];
@@ -257,40 +258,102 @@ export class WorkflowBuilder extends HTMLElement {
       }
     }
 
-    this.debugLog('adjList built', adjList);
-    const hasCycle = formsCycle(adjList, newLink.origin_id, newLink.target_id);
-    this.debugLog('formsCycle result:', hasCycle, newLink.origin_id, newLink.target_id);
+    const hasCycle = formsCycle(adjList, sourceNodeId, targetNodeId);
     if (hasCycle) {
-      this.debugLog('CYCLE DETECTED, DISCONNECTING');
-      const originNode = this.graph.getNodeById(newLink.origin_id);
+      const originNode = this.graph.getNodeById(sourceNodeId);
       if (originNode) {
-        originNode.disconnectOutput(newLink.origin_slot);
-        this.showToast("Circular loops are forbidden in Flow campaigns.");
+        originNode.disconnectOutput(sourceSlot);
+        this.showToast("🚫 Circular loops are forbidden in Flow campaigns.", 'error');
       }
     }
   }
 
-  private showToast(message: string) {
+  private showToast(message: string, type: 'error' | 'success' | 'warning' = 'error') {
     if (!this.shadowRoot) return;
     const toast = this.shadowRoot.getElementById('c1x-toast');
     if (toast) {
       toast.textContent = message;
+      toast.className = 'c1x-toast';
+      if (type !== 'error') toast.classList.add(type);
       toast.classList.add('show');
       
       if (this.toastTimeout) clearTimeout(this.toastTimeout);
       this.toastTimeout = setTimeout(() => {
         toast.classList.remove('show');
-      }, 3000);
+      }, 3500);
     }
   }
 
   private openModal(nodeId: number) {
-    if (!this.shadowRoot) return;
+    if (!this.shadowRoot || !this.graph) return;
     this.activeNodeId = nodeId;
+    
+    const node = this.graph.getNodeById(nodeId) as any;
+    if (!node) return;
+
     const modal = this.shadowRoot.getElementById('config-modal') as HTMLDialogElement;
     const input = this.shadowRoot.getElementById('config-input') as HTMLInputElement;
-    if (modal) {
-      if (input) input.value = '';
+    const label = this.shadowRoot.querySelector('.c1x-modal-body label') as HTMLLabelElement;
+    const headerTitle = this.shadowRoot.querySelector('.c1x-modal-header') as HTMLDivElement;
+    
+    if (modal && input && label && headerTitle) {
+      input.value = node.properties?.segmentName || '';
+      headerTitle.textContent = `Configure ${node.title || 'Node'}`;
+
+      switch (node.type) {
+        case 'c1x/audience':
+          label.textContent = "Segment Name:";
+          input.placeholder = "e.g. VIP Customers";
+          break;
+        case 'c1x/wait':
+          label.textContent = "Wait Duration:";
+          input.placeholder = "e.g. 3 Days";
+          break;
+        case 'c1x/action':
+          label.textContent = "Action Target / Task:";
+          input.placeholder = "e.g. Send Welcome Email";
+          break;
+        case 'c1x/split':
+          label.textContent = "Split Condition:";
+          input.placeholder = "e.g. Did Open Email == True";
+          break;
+        case 'c1x/ai':
+          label.textContent = "AI Generation Prompt:";
+          input.placeholder = "e.g. Generate 10% Discount subject line";
+          break;
+        case 'c1x/at_risk_warning':
+          label.textContent = "Risk Threshold / Model Score:";
+          input.placeholder = "e.g. > 85% Churn Risk";
+          break;
+        case 'c1x/smart_channel':
+          label.textContent = "Fallback Protocol:";
+          input.placeholder = "e.g. Wait 12h, then SMS";
+          break;
+        case 'c1x/audience_growth':
+          label.textContent = "Lookalike Source Seed:";
+          input.placeholder = "e.g. Last Month Top Buyers";
+          break;
+        case 'c1x/auto_testing':
+          label.textContent = "Optimization Metric:";
+          input.placeholder = "e.g. Highest Click-Through Rate";
+          break;
+        case 'c1x/competitor_detector':
+          label.textContent = "Target Competitor Domain:";
+          input.placeholder = "e.g. rival.com";
+          break;
+        case 'c1x/reply_handler':
+          label.textContent = "Human Escalation Keyword:";
+          input.placeholder = "e.g. 'Speak to manager'";
+          break;
+        case 'c1x/payment_trigger':
+          label.textContent = "Payment Event Type:";
+          input.placeholder = "e.g. Subscription Failed";
+          break;
+        default:
+          label.textContent = "Configuration Value:";
+          input.placeholder = "e.g. Value";
+          break;
+      }
       modal.showModal();
     }
   }
