@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>C1X Flow Dev Harness</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 2rem;
+        background-color: #f1f5f9;
+        font-family: system-ui, sans-serif;
+      }
+      .host-container {
+        max-width: 1000px;
+        margin: 0 auto;
+        /* Providing C1X Custom Properties to demonstrate Variable pass-through */
+        --c1x-primary-color: #dc2626; /* C1X Red */
+        --c1x-primary-hover: #b91c1c;
+      }
+      #log-output {
+        margin-top: 1rem;
+        padding: 1rem;
+        background: #1e293b;
+        color: #10b981;
+        border-radius: 8px;
+        font-family: monospace;
+        white-space: pre-wrap;
+        min-height: 50px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="host-container">
+      <h2>Host Application Sandbox</h2>
+      <p>This page simulates the React/AngularJS host parsing the strictly isolated Shadow DOM component.</p>
+      
+      <!-- Highly encapsulated Web Component tag with data payload -->
+      <c1x-workflow-builder id="builder" data-payload='{"nodes":[{"id":"n1","type":"audience"},{"id":"n2","type":"wait"}],"edges":[]}'></c1x-workflow-builder>
+
+      <h3>Host Event Listener Log:</h3>
+      <div id="log-output">Awaiting deployment signal from inside the Bubble...</div>
+    </div>
+
+    <script type="module" src="/src/index.ts"></script>
+    <script>
+      const builder = document.getElementById('builder');
+      const logOutput = document.getElementById('log-output');
+
+      // The host application listens for the cross-boundary c1x-deploy event
+      builder.addEventListener('c1x-deploy', (event) => {
+        console.log('Received c1x-deploy event in host window:', event.detail);
+        logOutput.textContent = `Event Received: c1x-deploy\nPayload Exported:\n${JSON.stringify(event.detail, null, 2)}`;
+      });
+    </script>
+  </body>
+</html>
