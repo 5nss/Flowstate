@@ -40,6 +40,62 @@ export class WorkflowBuilder extends HTMLElement {
 
   connectedCallback() {
     this.render();
+    setTimeout(() => {
+      this.runDebugCycleTest();
+    }, 1000);
+  }
+
+  private debugLog(msg: string, ...args: any[]) {
+    try {
+      const safeArgs = args.map(a => {
+        if (a && typeof a === 'object') {
+          return {
+             type: a.type,
+             has_connected: a.has_connected,
+             link_id: a.link_info?.id,
+             origin: a.link_info?.origin_id,
+             target: a.link_info?.target_id,
+             slot: a.link_info?.origin_slot
+          };
+        }
+        return a;
+      });
+      console.log('[DEBUG-TEST]', msg, ...safeArgs);
+      let div = document.getElementById('debug-cycles');
+      if (!div) {
+        div = document.createElement('div');
+        div.id = 'debug-cycles';
+        div.style.position = 'fixed';
+        div.style.bottom = '0';
+        div.style.left = '0';
+        div.style.background = 'white';
+        div.style.zIndex = '9999';
+        div.style.whiteSpace = 'pre';
+        document.body.appendChild(div);
+      }
+      div.innerHTML += msg + ' ' + JSON.stringify(safeArgs) + '\\n';
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  private runDebugCycleTest() {
+    if (!this.graph) return;
+    this.debugLog('Starting test');
+    const n1 = (LiteGraph as any).createNode('c1x/draftable_node');
+    const n2 = (LiteGraph as any).createNode('c1x/draftable_node');
+    this.graph.add(n1);
+    this.graph.add(n2);
+    
+    this.debugLog('Connecting n1 -> n2');
+    n1.connect(0, n2, 0);
+    this.graph.runStep(1); // Force update
+
+    this.debugLog('Connecting n2 -> n1 (Expect cycle)');
+    n2.connect(0, n1, 0);
+    this.graph.runStep(1); // Force update
+    
+    this.debugLog('Test finished. Toast classes:', this.shadowRoot?.getElementById('c1x-toast')?.className);
   }
 
   disconnectedCallback() {
@@ -91,7 +147,7 @@ export class WorkflowBuilder extends HTMLElement {
     
     // Also log it so its visible in the console during dev
     console.log('[Deploy Target] Clean Payload:', platformAgnosticPayload);
-    this.showToast("\u2705 Workflow deployed successfully!", 'success');
+    this.showToast("Workflow deployed successfully!");
   };
 
   private render() {
@@ -139,11 +195,9 @@ export class WorkflowBuilder extends HTMLElement {
             <canvas id="flow-canvas"></canvas>
           </div>
           
-          <dialog id="config-modal" class="c1x-modal">
+          <dialog id="config-modal" class="c1x-modal" style="width:380px;max-height:80vh;overflow-y:auto;">
             <div class="c1x-modal-header">Configure Node</div>
-            <div class="c1x-modal-body">
-              <label>Segment Name (or properties):</label>
-              <input type="text" id="config-input" placeholder="e.g. VIP Customers"/>
+            <div class="c1x-modal-body" id="config-fields-container">
             </div>
             <div class="c1x-modal-footer">
               <button id="btn-cancel" class="c1x-btn-secondary">Cancel</button>
@@ -209,7 +263,51 @@ export class WorkflowBuilder extends HTMLElement {
     if (canvasEl && !this.graph) {
       this.graph = new LGraph();
       this.canvasInstance = new LGraphCanvas(canvasEl, this.graph, { skip_render: false });
+
+      // Suppress ALL of LiteGraph's built-in property editing UIs
+      // These render directly on the DOM outside the Shadow DOM and conflict with our modal
+      this.canvasInstance.allow_searchbox = false;
+      this.canvasInstance.show_info = false;
       
+      // Block LiteGraph's default node panel / property editor from rendering
+      this.canvasInstance.onShowNodePanel = () => { /* blocked */ };
+      this.canvasInstance.processNodeDblClicked = (node: any) => {
+        // Route to our custom modal instead of LiteGraph's default panel
+        if (node && node.id != null) {
+          this.openModal(node.id);
+        }
+      };
+      // Block the prompt() dialog that LiteGraph uses for inline property editing
+      this.canvasInstance.prompt = () => { /* blocked */ };
+
+      // Intercept right-click on nodes: show our config modal instead of LiteGraph's context menu
+      this.canvasInstance.getNodeMenuOptions = (node: any) => {
+        return [
+          {
+            content: "Configure Properties",
+            callback: () => {
+              if (node && node.id != null) {
+                this.openModal(node.id);
+              }
+            }
+          },
+          null, // separator
+          {
+            content: "Delete Node",
+            callback: () => {
+              if (node && this.graph) {
+                this.graph.remove(node);
+              }
+            }
+          }
+        ];
+      };
+
+      // Also suppress the default canvas right-click menu (not on a node)
+      this.canvasInstance.getCanvasMenuOptions = () => {
+        return [];
+      };
+
       this.graph.start();
 
       this.resizeObserver = new ResizeObserver(() => {
@@ -220,9 +318,13 @@ export class WorkflowBuilder extends HTMLElement {
       });
       this.resizeObserver.observe(canvasEl.parentElement!);
 
-      canvasEl.addEventListener('c1x-node-added', ((e: CustomEvent) => {
-        this.openModal(e.detail.nodeId);
-      }) as EventListener);
+      // Open config modal automatically when a new node is added to the graph
+      this.graph.onNodeAdded = (node: any) => {
+        if (node && !node.properties?.configured) {
+          // Small delay to let LiteGraph finish setting up the node
+          setTimeout(() => this.openModal(node.id), 50);
+        }
+      };
 
       // Hook real-time cycle detection
       this.graph.onNodeConnectionChange = (
@@ -232,14 +334,17 @@ export class WorkflowBuilder extends HTMLElement {
         target_node?: any,
         _target_slot?: number
       ) => {
+        this.debugLog('onNodeConnectionChange fired', { type, source_node: source_node?.id, target_node: target_node?.id });
         if (type === LiteGraph.OUTPUT && target_node) {
           
           if (!source_node.properties?.configured || !target_node.properties?.configured) {
+            this.debugLog('DRAFT NODE CONNECTION BLOCKED');
             source_node.disconnectOutput(source_slot);
-            this.showToast("⚠ Nodes must be configured before connecting.", 'warning');
+            this.showToast("Nodes must be configured ('Save' via click) before connecting.");
             return;
           }
 
+          this.debugLog('Triggering validateGraphForCycles');
           this.validateGraphForCycles(source_node.id, target_node.id, source_slot);
         }
       };
@@ -258,29 +363,133 @@ export class WorkflowBuilder extends HTMLElement {
       }
     }
 
+    this.debugLog('adjList built', adjList);
     const hasCycle = formsCycle(adjList, sourceNodeId, targetNodeId);
+    this.debugLog('formsCycle result:', hasCycle, sourceNodeId, targetNodeId);
     if (hasCycle) {
+      this.debugLog('CYCLE DETECTED, DISCONNECTING');
       const originNode = this.graph.getNodeById(sourceNodeId);
       if (originNode) {
         originNode.disconnectOutput(sourceSlot);
-        this.showToast("🚫 Circular loops are forbidden in Flow campaigns.", 'error');
+        this.showToast("Circular loops are forbidden in Flow campaigns.");
       }
     }
   }
 
-  private showToast(message: string, type: 'error' | 'success' | 'warning' = 'error') {
+  private showToast(message: string) {
     if (!this.shadowRoot) return;
     const toast = this.shadowRoot.getElementById('c1x-toast');
     if (toast) {
       toast.textContent = message;
-      toast.className = 'c1x-toast';
-      if (type !== 'error') toast.classList.add(type);
       toast.classList.add('show');
       
       if (this.toastTimeout) clearTimeout(this.toastTimeout);
       this.toastTimeout = setTimeout(() => {
         toast.classList.remove('show');
-      }, 3500);
+      }, 3000);
+    }
+  }
+
+  private getNodeFieldConfig(nodeType: string): Array<{key: string, label: string, placeholder: string, type?: string, options?: string[]}> {
+    switch (nodeType) {
+      case 'c1x/audience':
+        return [
+          { key: 'segmentName', label: 'Segment Name', placeholder: 'e.g. VIP Customers' },
+          { key: 'source', label: 'Data Source', placeholder: 'e.g. CRM / Salesforce / CSV Import' },
+          { key: 'filterCriteria', label: 'Filter Criteria', placeholder: 'e.g. Purchase Count > 5' },
+          { key: 'refreshInterval', label: 'Auto-Refresh Interval', placeholder: 'e.g. Every 24 hours', type: 'select', options: ['Manual Only', 'Every 1 hour', 'Every 6 hours', 'Every 24 hours', 'Weekly'] }
+        ];
+      case 'c1x/wait':
+        return [
+          { key: 'segmentName', label: 'Step Label', placeholder: 'e.g. Cool-Down Period' },
+          { key: 'duration', label: 'Wait Duration', placeholder: 'e.g. 3' },
+          { key: 'durationUnit', label: 'Duration Unit', placeholder: '', type: 'select', options: ['Minutes', 'Hours', 'Days', 'Weeks'] },
+          { key: 'resumeCondition', label: 'Early Resume Condition (optional)', placeholder: 'e.g. User opens email' }
+        ];
+      case 'c1x/action':
+        return [
+          { key: 'segmentName', label: 'Action Name', placeholder: 'e.g. Send Welcome Email' },
+          { key: 'actionType', label: 'Action Type', placeholder: '', type: 'select', options: ['Send Email', 'Send SMS', 'Send Push Notification', 'Call Webhook', 'Update CRM Record', 'Add Tag'] },
+          { key: 'templateId', label: 'Template / Content ID', placeholder: 'e.g. tmpl_welcome_v2' },
+          { key: 'fallbackAction', label: 'Fallback on Failure', placeholder: 'e.g. Retry after 1 hour' }
+        ];
+      case 'c1x/split':
+        return [
+          { key: 'segmentName', label: 'Split Name', placeholder: 'e.g. Engagement Check' },
+          { key: 'conditionField', label: 'Condition Field', placeholder: 'e.g. email_opened' },
+          { key: 'conditionOperator', label: 'Operator', placeholder: '', type: 'select', options: ['Equals', 'Not Equals', 'Greater Than', 'Less Than', 'Contains', 'Is Empty'] },
+          { key: 'conditionValue', label: 'Condition Value', placeholder: 'e.g. true' }
+        ];
+      case 'c1x/ai':
+        return [
+          { key: 'segmentName', label: 'AI Task Name', placeholder: 'e.g. Subject Line Generator' },
+          { key: 'aiModel', label: 'Model', placeholder: '', type: 'select', options: ['GPT-4o', 'GPT-4o-mini', 'Claude 3.5 Sonnet', 'Gemini 1.5 Pro', 'Llama 3 70B'] },
+          { key: 'apiKey', label: 'API Key', placeholder: 'sk-...', type: 'password' },
+          { key: 'aiPrompt', label: 'Generation Prompt', placeholder: 'e.g. Write a 10% discount subject line for {{first_name}}' },
+          { key: 'maxTokens', label: 'Max Tokens', placeholder: 'e.g. 150' },
+          { key: 'temperature', label: 'Temperature (0-1)', placeholder: 'e.g. 0.7' }
+        ];
+      case 'c1x/at_risk_warning':
+        return [
+          { key: 'segmentName', label: 'Monitor Name', placeholder: 'e.g. Churn Risk Monitor' },
+          { key: 'riskModel', label: 'Predictive Model', placeholder: '', type: 'select', options: ['Built-in Churn Predictor', 'Custom ML Endpoint', 'RFM Score Based'] },
+          { key: 'riskThreshold', label: 'Risk Threshold (%)', placeholder: 'e.g. 85' },
+          { key: 'evaluationWindow', label: 'Evaluation Window', placeholder: '', type: 'select', options: ['Last 7 days', 'Last 14 days', 'Last 30 days', 'Last 90 days'] },
+          { key: 'modelEndpoint', label: 'Custom Model Endpoint (if applicable)', placeholder: 'https://api.example.com/predict' }
+        ];
+      case 'c1x/smart_channel':
+        return [
+          { key: 'segmentName', label: 'Channel Strategy Name', placeholder: 'e.g. Multi-Touch Outreach' },
+          { key: 'primaryChannel', label: 'Primary Channel', placeholder: '', type: 'select', options: ['Email', 'SMS', 'WhatsApp', 'Push Notification', 'Instagram DM'] },
+          { key: 'fallbackChannel', label: 'Fallback Channel', placeholder: '', type: 'select', options: ['SMS', 'WhatsApp', 'Push Notification', 'Email', 'Instagram DM'] },
+          { key: 'waitBeforeFallback', label: 'Wait Before Fallback', placeholder: 'e.g. 12 hours' },
+          { key: 'engagementSignal', label: 'Engagement Signal to Track', placeholder: '', type: 'select', options: ['Email Open', 'Link Click', 'App Open', 'Any Interaction'] }
+        ];
+      case 'c1x/audience_growth':
+        return [
+          { key: 'segmentName', label: 'Growth Campaign Name', placeholder: 'e.g. Q4 Expansion' },
+          { key: 'seedAudience', label: 'Seed Audience Source', placeholder: 'e.g. Top 500 Buyers Last Month' },
+          { key: 'platform', label: 'Ad Platform', placeholder: '', type: 'select', options: ['Meta (Facebook/Instagram)', 'Google Ads', 'LinkedIn', 'TikTok', 'All Platforms'] },
+          { key: 'lookalikePercent', label: 'Lookalike Similarity (%)', placeholder: 'e.g. 1 (top 1% match)' },
+          { key: 'dailyBudget', label: 'Daily Budget Cap ($)', placeholder: 'e.g. 500' }
+        ];
+      case 'c1x/auto_testing':
+        return [
+          { key: 'segmentName', label: 'Test Name', placeholder: 'e.g. Subject Line Test March' },
+          { key: 'variantCount', label: 'Number of Variants', placeholder: 'e.g. 4', type: 'select', options: ['2', '3', '4', '5', '6', '7', '8'] },
+          { key: 'sampleSize', label: 'Sample Size (%)', placeholder: 'e.g. 10' },
+          { key: 'optimizationMetric', label: 'Optimize For', placeholder: '', type: 'select', options: ['Open Rate', 'Click-Through Rate', 'Revenue Per Customer', 'Conversion Rate'] },
+          { key: 'confidenceLevel', label: 'Statistical Confidence', placeholder: '', type: 'select', options: ['90%', '95%', '99%'] }
+        ];
+      case 'c1x/competitor_detector':
+        return [
+          { key: 'segmentName', label: 'Monitor Name', placeholder: 'e.g. Competitor Watch Q1' },
+          { key: 'competitorDomains', label: 'Competitor Domains (comma-separated)', placeholder: 'e.g. rival.com, competitor.io' },
+          { key: 'intentProvider', label: 'Intent Data Provider', placeholder: '', type: 'select', options: ['Bombora', 'G2 Buyer Intent', 'ZoomInfo', 'Custom Webhook'] },
+          { key: 'intentApiKey', label: 'Provider API Key', placeholder: 'key_...', type: 'password' },
+          { key: 'triggerAction', label: 'On Detection', placeholder: '', type: 'select', options: ['Start Outreach Sequence', 'Alert Sales Team', 'Add to Retargeting Audience', 'Send Competitive Offer'] }
+        ];
+      case 'c1x/reply_handler':
+        return [
+          { key: 'segmentName', label: 'Handler Name', placeholder: 'e.g. Inbound Reply Router' },
+          { key: 'nlpProvider', label: 'NLP / AI Provider', placeholder: '', type: 'select', options: ['OpenAI GPT-4o', 'Google Gemini', 'AWS Comprehend', 'Custom Endpoint'] },
+          { key: 'nlpApiKey', label: 'NLP API Key', placeholder: 'sk-...', type: 'password' },
+          { key: 'escalationKeywords', label: 'Human Escalation Keywords', placeholder: 'e.g. manager, refund, cancel, complaint' },
+          { key: 'autoReplyTemplate', label: 'Auto-Reply Template ID', placeholder: 'e.g. tmpl_auto_ack_v1' },
+          { key: 'crmUpdateField', label: 'CRM Field to Update', placeholder: 'e.g. last_reply_sentiment' }
+        ];
+      case 'c1x/payment_trigger':
+        return [
+          { key: 'segmentName', label: 'Trigger Name', placeholder: 'e.g. Failed Payment Recovery' },
+          { key: 'paymentProvider', label: 'Payment Provider', placeholder: '', type: 'select', options: ['Stripe', 'PayPal', 'Braintree', 'Razorpay', 'Custom Webhook'] },
+          { key: 'paymentApiKey', label: 'Provider API / Webhook Key', placeholder: 'whsec_...', type: 'password' },
+          { key: 'eventType', label: 'Payment Event', placeholder: '', type: 'select', options: ['Payment Failed', 'Subscription Renewed', 'Subscription Cancelled', 'Refund Issued', 'Spending Milestone Reached'] },
+          { key: 'milestoneAmount', label: 'Milestone Amount (if applicable, $)', placeholder: 'e.g. 1000' }
+        ];
+      default:
+        return [
+          { key: 'segmentName', label: 'Name', placeholder: 'e.g. My Node' }
+        ];
     }
   }
 
@@ -292,67 +501,46 @@ export class WorkflowBuilder extends HTMLElement {
     if (!node) return;
 
     const modal = this.shadowRoot.getElementById('config-modal') as HTMLDialogElement;
-    const input = this.shadowRoot.getElementById('config-input') as HTMLInputElement;
-    const label = this.shadowRoot.querySelector('.c1x-modal-body label') as HTMLLabelElement;
+    const container = this.shadowRoot.getElementById('config-fields-container');
     const headerTitle = this.shadowRoot.querySelector('.c1x-modal-header') as HTMLDivElement;
     
-    if (modal && input && label && headerTitle) {
-      input.value = node.properties?.segmentName || '';
+    if (modal && container && headerTitle) {
       headerTitle.textContent = `Configure ${node.title || 'Node'}`;
+      container.innerHTML = '';
 
-      switch (node.type) {
-        case 'c1x/audience':
-          label.textContent = "Segment Name:";
-          input.placeholder = "e.g. VIP Customers";
-          break;
-        case 'c1x/wait':
-          label.textContent = "Wait Duration:";
-          input.placeholder = "e.g. 3 Days";
-          break;
-        case 'c1x/action':
-          label.textContent = "Action Target / Task:";
-          input.placeholder = "e.g. Send Welcome Email";
-          break;
-        case 'c1x/split':
-          label.textContent = "Split Condition:";
-          input.placeholder = "e.g. Did Open Email == True";
-          break;
-        case 'c1x/ai':
-          label.textContent = "AI Generation Prompt:";
-          input.placeholder = "e.g. Generate 10% Discount subject line";
-          break;
-        case 'c1x/at_risk_warning':
-          label.textContent = "Risk Threshold / Model Score:";
-          input.placeholder = "e.g. > 85% Churn Risk";
-          break;
-        case 'c1x/smart_channel':
-          label.textContent = "Fallback Protocol:";
-          input.placeholder = "e.g. Wait 12h, then SMS";
-          break;
-        case 'c1x/audience_growth':
-          label.textContent = "Lookalike Source Seed:";
-          input.placeholder = "e.g. Last Month Top Buyers";
-          break;
-        case 'c1x/auto_testing':
-          label.textContent = "Optimization Metric:";
-          input.placeholder = "e.g. Highest Click-Through Rate";
-          break;
-        case 'c1x/competitor_detector':
-          label.textContent = "Target Competitor Domain:";
-          input.placeholder = "e.g. rival.com";
-          break;
-        case 'c1x/reply_handler':
-          label.textContent = "Human Escalation Keyword:";
-          input.placeholder = "e.g. 'Speak to manager'";
-          break;
-        case 'c1x/payment_trigger':
-          label.textContent = "Payment Event Type:";
-          input.placeholder = "e.g. Subscription Failed";
-          break;
-        default:
-          label.textContent = "Configuration Value:";
-          input.placeholder = "e.g. Value";
-          break;
+      const fields = this.getNodeFieldConfig(node.type);
+
+      for (const field of fields) {
+        const wrapper = document.createElement('div');
+        wrapper.style.cssText = 'display:flex;flex-direction:column;gap:4px;margin-bottom:8px;';
+
+        const label = document.createElement('label');
+        label.textContent = field.label;
+        label.style.cssText = 'font-weight:500;font-size:0.8rem;color:#475569;';
+        wrapper.appendChild(label);
+
+        if (field.type === 'select' && field.options) {
+          const select = document.createElement('select');
+          select.setAttribute('data-config-key', field.key);
+          select.className = 'c1x-select';
+          for (const opt of field.options) {
+            const option = document.createElement('option');
+            option.value = opt;
+            option.textContent = opt;
+            if (node.properties?.[field.key] === opt) option.selected = true;
+            select.appendChild(option);
+          }
+          wrapper.appendChild(select);
+        } else {
+          const input = document.createElement('input');
+          input.setAttribute('data-config-key', field.key);
+          input.type = field.type || 'text';
+          input.placeholder = field.placeholder;
+          input.value = node.properties?.[field.key] || '';
+          input.style.cssText = 'padding:0.5rem;border:1px solid #cbd5e1;border-radius:4px;font-family:inherit;outline:none;font-size:0.875rem;';
+          wrapper.appendChild(input);
+        }
+        container.appendChild(wrapper);
       }
       modal.showModal();
     }
@@ -366,11 +554,19 @@ export class WorkflowBuilder extends HTMLElement {
     if (save && this.activeNodeId !== null && this.graph) {
       const node = this.graph.getNodeById(this.activeNodeId) as any;
       if (node) {
+        const container = this.shadowRoot.getElementById('config-fields-container');
+        if (container) {
+          const inputs = container.querySelectorAll('[data-config-key]');
+          inputs.forEach((el: any) => {
+            const key = el.getAttribute('data-config-key');
+            if (key) {
+              node.properties[key] = el.value;
+            }
+          });
+        }
         node.properties.configured = true;
-        const input = this.shadowRoot.getElementById('config-input') as HTMLInputElement;
-        if (input && input.value.trim() !== '') {
-          node.properties.segmentName = input.value;
-          node.title = input.value;
+        if (node.properties.segmentName && node.properties.segmentName.trim() !== '') {
+          node.title = node.properties.segmentName;
         }
         node.setDirtyCanvas(true, true);
       }
