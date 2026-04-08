@@ -1,7 +1,5 @@
 # Flow Workflow Builder - Agent Handoff Document
 
-**Welcome, next agent!** Read this document carefully before resuming work. You are tasked with completing a framework-agnostic Workflow Builder UI library using LiteGraph.js, Vanilla TypeScript, and native Web Components (Shadow DOM).
-
 ## 1. Project Overview & Architecture
 *   **Tech Stack:** TypeScript, Vite, LiteGraph.js (no React/Angular/Vue).
 *   **Core Paradigm:** The entire application is a custom Web Component (`<c1x-workflow-builder>`) with a strictly closed/isolated Shadow DOM.
